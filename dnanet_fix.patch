@@ -1,0 +1,109 @@
+diff --git a/model/parse_args_train.py b/model/parse_args_train.py
+index 32e5acf..8edfd9a 100644
+--- a/model/parse_args_train.py
++++ b/model/parse_args_train.py
+@@ -49,14 +49,17 @@ def parse_args():
+                         help=' Adam, Adagrad')
+     parser.add_argument('--scheduler', default='CosineAnnealingLR',
+                         choices=['CosineAnnealingLR', 'ReduceLROnPlateau'])
+-    parser.add_argument('--lr', type=float, default=0.05, metavar='LR',
+-                        help='learning rate (default: 0.1)')
++    parser.add_argument('--lr', type=float, default=None, metavar='LR',
++                        help='learning rate (default: 0.05 for Adagrad, 0.0005 for Adam)')
+     # cuda and logging
+     parser.add_argument('--gpus', type=str, default='0',
+                         help='Training with GPUs, you can specify 1,3 for example.')
+ 
+ 
+     args = parser.parse_args()
++    # 0.05 is only valid for Adagrad; Adam collapses to all-background with it
++    if args.lr is None:
++        args.lr = {'Adagrad': 0.05, 'Adam': 0.0005}[args.optimizer]
+     # make dir for save result
+     args.save_dir = make_dir(args.deep_supervision, args.dataset, args.model)
+     # save training log
+diff --git a/model/utils.py b/model/utils.py
+index eb48f42..3fd51fc 100644
+--- a/model/utils.py
++++ b/model/utils.py
+@@ -249,7 +249,7 @@ def save_model(mean_IOU, best_iou, save_dir, save_prefix, train_loss, test_loss,
+             'epoch': epoch,
+             'state_dict': net,
+             'loss': test_loss,
+-            'mean_IOU': mean_IOU,
++            'mean_IOU': float(mean_IOU),
+         }, save_path='result/' + save_dir,
+             filename='mIoU_' + '_' + save_prefix + '_epoch' + '.pth.tar')
+ 
+@@ -289,7 +289,7 @@ def init_weights(net, init_type='normal'):
+ def make_dir(deep_supervision, dataset, model):
+     now = datetime.now()
+     dt_string = now.strftime("%d_%m_%Y_%H_%M_%S")
+-    if deep_supervision:
++    if str(deep_supervision) == 'True':
+         save_dir = "%s_%s_%s_wDS" % (dataset, model, dt_string)
+     else:
+         save_dir = "%s_%s_%s_woDS" % (dataset, model, dt_string)
+diff --git a/train.py b/train.py
+index 3814fbc..c99d7af 100644
+--- a/train.py
++++ b/train.py
+@@ -42,7 +42,7 @@ class Trainer(object):
+ 
+         # Choose and load model (this paper is finished by one GPU)
+         if args.model   == 'DNANet':
+-            model       = DNANet(num_classes=1,input_channels=args.in_channels, block=Res_CBAM_block, num_blocks=num_blocks, nb_filter=nb_filter, deep_supervision=args.deep_supervision)
++            model       = DNANet(num_classes=1,input_channels=args.in_channels, block=Res_CBAM_block, num_blocks=num_blocks, nb_filter=nb_filter, deep_supervision=(args.deep_supervision == 'True'))
+ 
+         model           = model.cuda()
+         model.apply(weights_init_xavier)
+@@ -56,7 +56,8 @@ class Trainer(object):
+             self.optimizer  = torch.optim.Adagrad(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr)
+         if args.scheduler   == 'CosineAnnealingLR':
+             self.scheduler  = lr_scheduler.CosineAnnealingLR( self.optimizer, T_max=args.epochs, eta_min=args.min_lr)
+-        self.scheduler.step()
++        else:
++            raise NotImplementedError('only CosineAnnealingLR is implemented')
+ 
+         # Evaluation metrics
+         self.best_iou       = 0
+@@ -93,7 +94,9 @@ class Trainer(object):
+         tbar = tqdm(self.test_data)
+         self.model.eval()
+         self.mIoU.reset()
++        self.ROC.reset()
+         losses = AverageMeter()
++        pred_pos, gt_pos, max_logit = 0, 0, -float('inf')
+ 
+         with torch.no_grad():
+             for i, ( data, labels) in enumerate(tbar):
+@@ -112,19 +115,29 @@ class Trainer(object):
+                 losses.update(loss.item(), pred.size(0))
+                 self.ROC .update(pred, labels)
+                 self.mIoU.update(pred, labels)
++                pred_pos += int((pred > 0).sum()); gt_pos += int((labels > 0).sum())
++                max_logit = max(max_logit, pred.max().item())
+                 ture_positive_rate, false_positive_rate, recall, precision = self.ROC.get()
+                 _, mean_IOU = self.mIoU.get()
+                 tbar.set_description('Epoch %d, test loss %.4f, mean_IoU: %.4f' % (epoch, losses.avg, mean_IOU ))
+             test_loss=losses.avg
++        # collapse monitor: predicted px = 0 with a very negative max logit means all-background
++        print('Epoch %d | lr %.2e | GT px %d | predicted px %d | max logit %.2f'
++              % (epoch, self.optimizer.param_groups[0]['lr'], gt_pos, pred_pos, max_logit))
+         # save high-performance model
+         save_model(mean_IOU, self.best_iou, self.save_dir, self.save_prefix,
+                    self.train_loss, test_loss, recall, precision, epoch, self.model.state_dict())
++        self.best_iou = max(self.best_iou, mean_IOU)
++        # always keep the latest weights, even when mIoU is 0
++        save_ckpt({'epoch': epoch, 'state_dict': self.model.state_dict(), 'loss': test_loss, 'mean_IOU': float(mean_IOU)},
++                  save_path='result/' + self.save_dir, filename='last_' + self.save_prefix + '.pth.tar')
+ 
+ def main(args):
+     trainer = Trainer(args)
+     for epoch in range(args.start_epoch, args.epochs):
+         trainer.training(epoch)
+         trainer.testing(epoch)
++        trainer.scheduler.step()
+ 
+ 
+ if __name__ == "__main__":
